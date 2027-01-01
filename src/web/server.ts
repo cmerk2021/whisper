@@ -8,9 +8,9 @@ import type { ConfessionService } from '../bot/service.js';
 import type { AppContext } from '../context.js';
 import { log } from '../util/logger.js';
 import { authRouter, csrfMiddleware, locals, sessionMiddleware } from './auth.js';
-import { html } from './html.js';
-import { errorPage, layout, setSourceUrl } from './layout.js';
+import { bareLayout, errorPage, setSourceUrl } from './layout.js';
 import { guildRouter, inviteUrl, serverListRouter } from './routes.js';
+import { landingPage } from './views/servers.js';
 
 const PUBLIC_DIR = fileURLToPath(new URL('../../public', import.meta.url));
 
@@ -76,22 +76,7 @@ export function createWebApp(ctx: AppContext, service: ConfessionService): expre
   app.get('/', (_req, res) => {
     const { session, flash } = locals(res);
     if (session) return res.redirect('/servers');
-    res.send(
-      layout({
-        title: 'Whisper',
-        session: null,
-        flash,
-        body: html`<div class="card hero">
-          <div class="big">🤫</div>
-          <h2>Whisper</h2>
-          <p>Anonymous confessions for your Discord server. Self-hosted and open source.</p>
-          <div class="hero-actions">
-            <a class="btn btn-lg" href="/login">Log in with Discord</a>
-            <a class="btn btn-lg btn-secondary" href="${inviteUrl(ctx.config.clientId)}" target="_blank" rel="noopener noreferrer">Invite the bot</a>
-          </div>
-        </div>`,
-      }),
-    );
+    res.send(bareLayout('Whisper', landingPage(inviteUrl(ctx.config.clientId)), flash));
   });
 
   app.use(authRouter(ctx));

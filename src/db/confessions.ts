@@ -157,24 +157,89 @@ export function markDeleted(db: DB, id: number, modId: string, now = Date.now())
   ).run(modId, now, id);
 }
 
+/** `approved` is not a stored status: it is a posted confession that a moderator approved. */
+export type ConfessionFilter = ConfessionStatus | 'approved';
+
 export interface ListOptions {
-  status?: ConfessionStatus | undefined;
+  status?: ConfessionFilter | undefined;
   number?: number | undefined;
+  /** Case-insensitive substring match on the confession text. */
+  search?: string | undefined;
+  sort?: 'newest' | 'oldest' | undefined;
   page: number;
   pageSize: number;
 }
 
+export function escapeLike(s: string): string {
+  return s.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
 export function listConfessions(db: DB, guildId: string, o: ListOptions): { rows: Confession[]; total: number } {
   const where = ['guild_id = @guildId'];
-  if (o.status) where.push('status = @status');
+  if (o.status === 'approved') where.push("status = 'posted' AND resolved_by IS NOT NULL");
+  else if (o.status) where.push('status = @status');
   if (o.number !== undefined) where.push('number = @number');
-  const params = { guildId, status: o.status, number: o.number, limit: o.pageSize, offset: (o.page - 1) * o.pageSize };
+  const search = o.search?.trim();
+  if (search) where.push("content LIKE @search ESCAPE '\\'");
+  const params = {
+    guildId,
+    status: o.status,
+    number: o.number,
+    search: search ? `%${escapeLike(search)}%` : undefined,
+    limit: o.pageSize,
+    offset: (o.page - 1) * o.pageSize,
+  };
   const w = where.join(' AND ');
+  const order = o.sort === 'oldest' ? 'ASC' : 'DESC';
   const total = (db.prepare(`SELECT COUNT(*) AS n FROM confessions WHERE ${w}`).get(params) as { n: number }).n;
   const rows = db
-    .prepare(`SELECT * FROM confessions WHERE ${w} ORDER BY number DESC LIMIT @limit OFFSET @offset`)
+    .prepare(`SELECT * FROM confessions WHERE ${w} ORDER BY number ${order} LIMIT @limit OFFSET @offset`)
     .all(params) as Row[];
   return { rows: rows.map(fromRow), total };
+}
+
+export interface ConfessionStats {
+  total: number;
+  pending: number;
+  flaggedPending: number;
+  posted: number;
+  approved: number;
+  rejected: number;
+  deleted: number;
+  /** Rows that still hold an encrypted author. */
+  withAuthor: number;
+  /** Rows whose author was erased by the retention policy. */
+  authorWiped: number;
+  /** Confessions created since `since`. */
+  recent: number;
+  lastCreatedAt: number | null;
+  maxNumber: number;
+}
+
+/** Aggregate counts for the dashboard. Read-only. */
+export function confessionStats(db: DB, guildId: string, since = Date.now() - 7 * 24 * 60 * 60 * 1000): ConfessionStats {
+  const r = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+        COALESCE(SUM(status = 'pending'), 0) AS pending,
+        COALESCE(SUM(status = 'pending' AND flagged = 1), 0) AS flaggedPending,
+        COALESCE(SUM(status = 'posted'), 0) AS posted,
+        COALESCE(SUM(status = 'posted' AND resolved_by IS NOT NULL), 0) AS approved,
+        COALESCE(SUM(status = 'rejected'), 0) AS rejected,
+        COALESCE(SUM(status = 'deleted'), 0) AS deleted,
+        COALESCE(SUM(author_enc IS NOT NULL), 0) AS withAuthor,
+        COALESCE(SUM(author_wiped_at IS NOT NULL), 0) AS authorWiped,
+        COALESCE(SUM(created_at >= @since), 0) AS recent,
+        MAX(created_at) AS lastCreatedAt,
+        COALESCE(MAX(number), 0) AS maxNumber
+       FROM confessions WHERE guild_id = @guildId`,
+    )
+    .get({ guildId, since }) as ConfessionStats;
+  return r;
+}
+
+export function countPending(db: DB, guildId: string): number {
+  return (db.prepare("SELECT COUNT(*) AS n FROM confessions WHERE guild_id = ? AND status = 'pending'").get(guildId) as { n: number }).n;
 }
 
 export function listPending(db: DB, guildId: string): Confession[] {

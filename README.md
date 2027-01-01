@@ -9,7 +9,7 @@ Members submit confessions with a button or `/confess`. Whisper posts them as em
 - ✅ Optional approval queue, blocked-word filter, cooldowns and a daily cap
 - 🔐 Authors encrypted at rest (AES-256-GCM). Reveals are audited.
 - 🚫 Block authors without learning who they are
-- 🖥️ A Discord-styled web dashboard for settings and moderation
+- 🖥️ A web dashboard (dark and light themes) with an overview, approval queue, confession browser, moderation log and guided setup
 - 🐳 A single Docker container backed by SQLite. No telemetry, no phone-home.
 
 ---
@@ -159,6 +159,15 @@ Blocked users see only: *"You are not able to submit confessions in this server.
 
 ---
 
+## The dashboard
+
+Log in with Discord and pick a server. The sidebar has two groups:
+
+- **Workspace**: *Overview* (statistics, pending confessions, recent activity and a server health check that verifies the channels, the bot's channel permissions, moderator roles and the Confess panel), *Confessions* (search, status filters, sorting, and a detail panel with history and actions), *Approval Queue*, *Moderation* (a timeline of approvals, rejections, deletions, reveals and blocks) and *Blocked Authors*.
+- **Management**: the settings, split into *General*, *Submission*, *Moderation*, *Privacy*, *Permissions* and *Threads*, plus *Blocked Words* and the *Reveal Audit Log*.
+
+A new server shows a **Setup Guide** that walks through the confession channel, moderation, privacy and moderator roles, then posts the Confess panel. Settings pages warn about unsaved changes before you leave. The dashboard works without JavaScript; with it, actions run without full page reloads.
+
 ## Settings reference
 
 All settings are per server and edited in the dashboard. Anyone with **Manage Server** can change settings. Only moderators can reveal, block, approve or delete.
@@ -180,7 +189,7 @@ All settings are per server and edited in the dashboard. Anyone with **Manage Se
 | Retention | forever | Erase confession authors after N days (1–3650) |
 | Moderator roles | none | Roles that can reveal, block, approve and delete, in addition to Administrators |
 
-**Blocked words** (dashboard → *Blocked words*): plain entries match whole words, ignoring case. They are matched after Unicode normalization, so fullwidth letters and zero-width characters don't get around them. Regex entries are checked for patterns that could freeze the bot (for example, nested quantifiers like `(a+)+`, backreferences and lookarounds) and are rejected if unsafe. The page has a test box.
+**Blocked words** (dashboard → *Blocked Words*): plain entries match whole words, ignoring case. They are matched after Unicode normalization, so fullwidth letters and zero-width characters don't get around them. Regex entries are checked for patterns that could freeze the bot (for example, nested quantifiers like `(a+)+`, backreferences and lookarounds) and are rejected if unsafe. The page has a test box.
 
 **Numbering:** every confession gets the next number for its server, including rejected ones. Numbers are never reused, so gaps are normal.
 
@@ -189,9 +198,9 @@ All settings are per server and edited in the dashboard. Anyone with **Manage Se
 ## How reveal and audit work
 
 1. When someone confesses, Whisper encrypts their user ID with a key derived from `ENCRYPTION_KEY`. The server ID and confession number are used as authenticated data.
-2. A moderator reveals the author in one of three ways: `/getconfession`, the **Reveal Confessor** context menu, or **Reveal** in the dashboard's confession browser (after a confirmation prompt). Whisper checks that the person is a moderator, decrypts the ID, and shows the result only to that moderator.
+2. A moderator reveals the author in one of three ways: `/getconfession`, the **Reveal Confessor** context menu, or **Reveal author** in a confession's detail panel in the dashboard (after a confirmation prompt that explains the audit trail). Whisper checks that the person is a moderator, decrypts the ID, and shows the result only to that moderator.
 3. Before the result is shown, Whisper writes an audit row: **who revealed**, **which confession number**, **method** (`command`, `context_menu` or `web`) and **time**. The author is not part of the row.
-4. Anyone with Manage Server can view the log under *Reveal audit log*. Admins can use it to spot abuse of the reveal feature.
+4. Anyone with Manage Server can view the log under *Reveal Audit Log*, filterable by confession, moderator and method. Admins can use it to spot abuse of the reveal feature.
 
 `/blockauthor` and the dashboard's **Block author** decrypt the author only in memory, to compute the block hash. Nothing is shown and nothing is written to the audit log, because nobody learns the identity.
 
@@ -264,10 +273,11 @@ src/
   crypto/   AES-GCM, HKDF, HMAC helpers
   db/       SQLite schema, migrations and queries
   bot/      discord.js client, commands, interaction handlers, confession service
-  web/      Express dashboard: OAuth, sessions, CSRF, pages, settings validation
+  web/      Express dashboard: OAuth, sessions, CSRF, routes, settings validation
+    views/  server-rendered pages; ui.ts and icons.ts hold shared components
   jobs/     retention and cleanup
   util/     SSRF-safe fetch, image sanitizing, blocked-word matcher, rate limits, authorization
-public/     dashboard CSS/JS (no inline scripts or styles: strict CSP)
+public/     dashboard CSS/JS and icons (no inline scripts or styles: strict CSP)
 test/       vitest
 ```
 

@@ -3,17 +3,57 @@ import express, { type NextFunction, type Request, type Response, type Router } 
 import type { ConfessionService, Result } from '../bot/service.js';
 import { fetchMember, memberAuthInfo } from '../bot/discord.js';
 import type { AppContext } from '../context.js';
-import { getConfessionById, getConfessionByNumber, listConfessions, listPending, type ConfessionStatus } from '../db/confessions.js';
-import { getGuild as getSettings, updateGuildSettings, type GuildSettings } from '../db/guilds.js';
-import { addBlockedWord, listAudit, listBlockedWords, listBlocks, removeBlock, removeBlockedWord } from '../db/moderation.js';
+import {
+  confessionStats,
+  countPending,
+  getConfessionById,
+  getConfessionByNumber,
+  listConfessions,
+  listPending,
+  type ConfessionFilter,
+} from '../db/confessions.js';
+import { getGuild as getSettings, peekGuild, updateGuildSettings, type GuildSettings } from '../db/guilds.js';
+import {
+  ACTIVITY_KINDS,
+  addBlockedWord,
+  countActivitySince,
+  listActivity,
+  listBlockedWords,
+  listBlocks,
+  queryAudit,
+  removeBlock,
+  removeBlockedWord,
+  type ActivityKind,
+  type RevealMethod,
+} from '../db/moderation.js';
 import { isAuthorized } from '../util/authz.js';
 import { compileMatcher, validateEntry } from '../util/blockedWords.js';
 import { canManage, locals, refreshGuildsIfStale, requireLogin, setFlash } from './auth.js';
-import { html, type SafeHtml } from './html.js';
-import { csrfField, errorPage, fmtDate, guildIcon, layout, pagination, type GuildNav } from './layout.js';
-import { ARCHIVE_OPTIONS, formatZodErrors, SettingsFormSchema, toEditable, validateAgainstGuild } from './settingsSchema.js';
+import { type SafeHtml } from './html.js';
+import { errorPage, layout, type GuildNav } from './layout.js';
+import {
+  fieldErrors,
+  isSection,
+  mergeSection,
+  SECTION_FIELDS,
+  SettingsFormSchema,
+  toEditable,
+  toForm,
+  validateAgainstGuildFields,
+  type FormValues,
+  type SettingsSection,
+} from './settingsSchema.js';
+import type { Crumb } from './ui.js';
+import type { ViewCtx } from './views/common.js';
+import { browserPage, type RevealOutcome } from './views/confessions.js';
+import { activityPage, auditPage, blocksPage, queuePage, wordsPage } from './views/moderation.js';
+import { overviewPage, type HealthCheck } from './views/overview.js';
+import { serversPage } from './views/servers.js';
+import { SECTION_META, settingsPage, type PermCheck, type SettingsData } from './views/settings.js';
+import { SETUP_STEPS, setupPage } from './views/setup.js';
 
 const PAGE_SIZE = 25;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const BOT_PERMISSIONS =
   PermissionFlagsBits.ViewChannel |
@@ -38,6 +78,17 @@ export function inviteUrl(clientId: string, guildId?: string): string {
   return u.toString();
 }
 
+/**
+ * Where a POST may send the user afterwards (`_return` form field). Only
+ * relative paths inside the current guild that match this list are honoured,
+ * so it can't be used as an open redirect.
+ */
+const RETURN_RE = /^(overview|queue|confessions(\?view=\d{1,9})?|settings\/(general|submission|moderation|privacy|permissions|threads)|setup\/[1-6])$/;
+
+export function safeReturn(v: unknown, fallback: string): string {
+  return typeof v === 'string' && RETURN_RE.test(v) ? v : fallback;
+}
+
 interface GuildAccess {
   guild: Guild;
   settings: GuildSettings;
@@ -52,28 +103,102 @@ function access(res: Response): GuildAccess {
 const memberCache = new Map<string, { manage: boolean; isAdministrator: boolean; roleIds: readonly string[]; exp: number }>();
 const MEMBER_TTL_MS = 30_000;
 
+const permName = (p: bigint): string =>
+  (Object.entries(PermissionFlagsBits).find(([, v]) => v === p)?.[0] ?? String(p)).replace(/([a-z])([A-Z])/g, '$1 $2');
+
+const BASE_PERMS = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks, PermissionFlagsBits.AttachFiles];
+
+/** Permissions the bot needs in each configured channel (unchanged from the original settings page). */
+function neededPerms(s: GuildSettings) {
+  return {
+    confession: [
+      ...BASE_PERMS,
+      ...(s.threadsEnabled ? [PermissionFlagsBits.CreatePublicThreads, PermissionFlagsBits.ManageThreads] : []),
+      PermissionFlagsBits.ManageMessages,
+    ],
+    mod: [...BASE_PERMS, PermissionFlagsBits.ReadMessageHistory],
+  };
+}
+
+function channelCheck(g: Guild, id: string | null, label: string, needs: bigint[]): PermCheck | null {
+  if (!id) return null;
+  const ch = g.channels.cache.get(id);
+  if (!ch) return { label, channelName: null, missing: true, perms: [] };
+  const me = g.members.me;
+  if (!me) return null; // can't verify without the bot's own member; report nothing rather than guess
+  const perms = ch.permissionsFor(me);
+  return { label, channelName: ch.name, missing: false, perms: needs.map((p) => ({ name: permName(p), ok: !!perms?.has(p) })) };
+}
+
+function permChecks(g: Guild, s: GuildSettings): PermCheck[] {
+  const n = neededPerms(s);
+  return [channelCheck(g, s.confessionChannelId, 'Confession channel', n.confession), channelCheck(g, s.modChannelId, 'Moderator channel', n.mod)].filter(
+    (c): c is PermCheck => c !== null,
+  );
+}
+
+function panelInfo(g: Guild, s: GuildSettings) {
+  const posted = !!s.panelMessageId;
+  return {
+    posted,
+    channelName: s.panelChannelId ? (g.channels.cache.get(s.panelChannelId)?.name ?? null) : null,
+    stale: posted && s.panelChannelId !== s.confessionChannelId,
+  };
+}
+
+export function isSetupComplete(s: Pick<GuildSettings, 'confessionChannelId' | 'panelMessageId' | 'panelChannelId'>): boolean {
+  return !!s.confessionChannelId && !!s.panelMessageId && s.panelChannelId === s.confessionChannelId;
+}
+
+function normalizeBody(body: Record<string, unknown>): FormValues {
+  const out: FormValues = {};
+  for (const [k, v] of Object.entries(body)) {
+    if (typeof v === 'string') out[k] = v;
+    else if (Array.isArray(v)) out[k] = v.filter((x): x is string => typeof x === 'string');
+  }
+  return out;
+}
+
 export function guildRouter(ctx: AppContext, service: ConfessionService): Router {
   const r = express.Router();
   const { db, client } = ctx;
 
   // ---------------------------------------------------------------- helpers
 
-  const page = (req: Request, res: Response, title: string, active: string, body: SafeHtml, status = 200) => {
+  const viewCtx = (res: Response): ViewCtx => ({ guildId: access(res).guild.id, session: locals(res).session, authorized: access(res).authorized });
+
+  const page = (_req: Request, res: Response, o: { title: string; active: string; body: SafeHtml; crumbs?: Crumb[]; status?: number }) => {
     const a = access(res);
+    const session = locals(res).session!;
     const nav: GuildNav = {
       id: a.guild.id,
       name: a.guild.name,
       icon: a.guild.icon,
-      active,
+      active: o.active,
       authorized: a.authorized,
-      pendingCount: listPending(db, a.guild.id).length,
+      pendingCount: countPending(db, a.guild.id),
+      setupComplete: isSetupComplete(a.settings),
     };
-    res.status(status).send(layout({ title, session: locals(res).session, flash: locals(res).flash, guild: nav, body }));
+    const guilds = session.guilds.filter((g) => canManage(g) && client.guilds.cache.has(g.id)).map((g) => ({ id: g.id, name: g.name, icon: g.icon }));
+    if (!guilds.some((g) => g.id === a.guild.id)) guilds.unshift({ id: a.guild.id, name: a.guild.name, icon: a.guild.icon });
+    res.status(o.status ?? 200).send(
+      layout({
+        title: o.title,
+        session,
+        flash: locals(res).flash,
+        guild: nav,
+        guilds,
+        botReady: client.isReady(),
+        crumbs: [{ label: a.guild.name, href: `/g/${a.guild.id}/overview` }, ...(o.crumbs ?? [{ label: o.title }])],
+        body: o.body,
+      }),
+    );
   };
 
-  const back = (res: Response, path: string, result: Result | { ok: boolean; message: string }) => {
+  /** Flash a result and redirect to `_return` (if allowed) or the fallback path inside this guild. */
+  const back = (req: Request, res: Response, fallback: string, result: Result | { ok: boolean; message: string }) => {
     setFlash(ctx, res, result.ok ? 'ok' : 'error', result.message);
-    res.redirect(`/g/${access(res).guild.id}/${path}`);
+    res.redirect(`/g/${access(res).guild.id}/${safeReturn((req.body as Record<string, unknown> | undefined)?._return, fallback)}`);
   };
 
   const requireMod = (req: Request, res: Response, next: NextFunction) => {
@@ -86,10 +211,10 @@ export function guildRouter(ctx: AppContext, service: ConfessionService): Router
     next();
   };
 
-  const userLabels = async (ids: string[]): Promise<Map<string, string>> => {
+  const userLabels = async (ids: (string | null | undefined)[]): Promise<Map<string, string>> => {
     const out = new Map<string, string>();
     await Promise.all(
-      [...new Set(ids)].map(async (id) => {
+      [...new Set(ids.filter((x): x is string => !!x))].map(async (id) => {
         const u = client.users.cache.get(id) ?? (await client.users.fetch(id).catch(() => null));
         out.set(id, u ? u.username : 'unknown user');
       }),
@@ -137,7 +262,96 @@ export function guildRouter(ctx: AppContext, service: ConfessionService): Router
     next();
   });
 
-  r.get('/g/:guildId', (_req, res) => res.redirect(`/g/${access(res).guild.id}/settings`));
+  r.get('/g/:guildId', (_req, res) => res.redirect(`/g/${access(res).guild.id}/overview`));
+
+  // --------------------------------------------------------------- overview
+
+  r.get('/g/:guildId/overview', async (req, res) => {
+    const { guild, settings: s } = access(res);
+    const stats = confessionStats(db, guild.id);
+    const pending = listPending(db, guild.id).slice(0, 5);
+    const recent = listConfessions(db, guild.id, { page: 1, pageSize: 6 }).rows;
+    const activity = listActivity(db, guild.id, { page: 1, pageSize: 6 }).rows;
+    const reveals = queryAudit(db, guild.id, { page: 1, pageSize: 5 }).rows;
+    const names = await userLabels([...activity.map((a) => a.actorId), ...reveals.map((a) => a.revealerId)]);
+
+    const checks: HealthCheck[] = [];
+    const base = `/g/${guild.id}`;
+    const ping = client.ws.ping;
+    checks.push(
+      client.isReady()
+        ? { label: 'Discord connection', status: 'ok', detail: `Connected${client.user ? ` as ${client.user.tag}` : ''}${ping >= 0 ? ` · ${Math.round(ping)} ms` : ''}` }
+        : { label: 'Discord connection', status: 'error', detail: 'The bot is not connected to the Discord gateway. Check the server logs.' },
+    );
+    const pc = permChecks(guild, s);
+    const confCheck = pc.find((c) => c.label === 'Confession channel');
+    const modCheck = pc.find((c) => c.label === 'Moderator channel');
+    const missingOf = (c: PermCheck | undefined) => (c ? c.perms.filter((p) => !p.ok).map((p) => p.name) : []);
+    if (!s.confessionChannelId) {
+      checks.push({ label: 'Confession channel', status: 'error', detail: "Not set, so members can't confess yet.", href: `${base}/settings/general`, action: 'Set' });
+    } else if (confCheck?.missing) {
+      checks.push({ label: 'Confession channel', status: 'error', detail: 'The configured channel no longer exists.', href: `${base}/settings/general`, action: 'Fix' });
+    } else if (missingOf(confCheck).length) {
+      checks.push({ label: 'Confession channel', status: 'error', detail: `In #${confCheck!.channelName}, the bot is missing: ${missingOf(confCheck).join(', ')}.`, href: `${base}/settings/permissions`, action: 'Review' });
+    } else {
+      checks.push({ label: 'Confession channel', status: 'ok', detail: `#${confCheck?.channelName ?? guild.channels.cache.get(s.confessionChannelId)?.name ?? s.confessionChannelId}` });
+    }
+    const queueUsed = s.approvalRequired || s.filterAction === 'queue';
+    if (!s.modChannelId) {
+      checks.push(
+        queueUsed
+          ? { label: 'Moderator channel', status: 'error', detail: 'The approval queue is in use but no moderator channel is set.', href: `${base}/settings/moderation`, action: 'Set' }
+          : { label: 'Moderator channel', status: 'info', detail: 'Not set. Only needed for the approval queue.' },
+      );
+    } else if (modCheck?.missing) {
+      checks.push({ label: 'Moderator channel', status: queueUsed ? 'error' : 'warn', detail: 'The configured channel no longer exists.', href: `${base}/settings/moderation`, action: 'Fix' });
+    } else if (missingOf(modCheck).length) {
+      checks.push({ label: 'Moderator channel', status: queueUsed ? 'error' : 'warn', detail: `In #${modCheck!.channelName}, the bot is missing: ${missingOf(modCheck).join(', ')}.`, href: `${base}/settings/permissions`, action: 'Review' });
+    } else {
+      checks.push({ label: 'Moderator channel', status: 'ok', detail: `#${modCheck?.channelName ?? s.modChannelId}${queueUsed ? '' : ' · approval queue currently unused'}` });
+    }
+    const liveRoles = s.allowedRoleIds.filter((id) => guild.roles.cache.has(id));
+    const goneRoles = s.allowedRoleIds.length - liveRoles.length;
+    if (goneRoles > 0) {
+      checks.push({ label: 'Moderator roles', status: 'warn', detail: `${goneRoles} configured role${goneRoles === 1 ? ' no longer exists' : 's no longer exist'}.`, href: `${base}/settings/permissions`, action: 'Review' });
+    } else if (liveRoles.length === 0) {
+      checks.push({ label: 'Moderator roles', status: 'info', detail: 'None set, so only Administrators can moderate.', href: `${base}/settings/permissions`, action: 'Add' });
+    } else {
+      checks.push({ label: 'Moderator roles', status: 'ok', detail: `${liveRoles.length} role${liveRoles.length === 1 ? '' : 's'} can moderate` });
+    }
+    const panel = panelInfo(guild, s);
+    if (!panel.posted) checks.push({ label: 'Confess panel', status: 'warn', detail: 'Not posted yet. Members can still use /confess.', href: `${base}/settings/general`, action: 'Post' });
+    else if (panel.stale) checks.push({ label: 'Confess panel', status: 'warn', detail: `Posted in #${panel.channelName ?? 'a previous channel'}, not the current confession channel.`, href: `${base}/settings/general`, action: 'Move' });
+    else checks.push({ label: 'Confess panel', status: 'ok', detail: `Posted in #${panel.channelName ?? 'the confession channel'}` });
+    checks.push(
+      s.retentionDays
+        ? { label: 'Privacy', status: 'ok', detail: `Authors encrypted; erased after ${s.retentionDays} day${s.retentionDays === 1 ? '' : 's'}` }
+        : { label: 'Privacy', status: 'info', detail: 'Authors encrypted and kept until a confession is deleted.', href: `${base}/settings/privacy`, action: 'Review' },
+    );
+
+    const setupDone = 1 + (s.confessionChannelId ? 1 : 0) + (isSetupComplete(s) ? 1 : 0);
+    page(req, res, {
+      title: 'Overview',
+      active: 'overview',
+      crumbs: [{ label: 'Overview' }],
+      body: overviewPage(
+        {
+          guild: { id: guild.id, name: guild.name, icon: guild.icon, memberCount: typeof guild.memberCount === 'number' ? guild.memberCount : null },
+          bot: { ready: client.isReady(), ping: ping >= 0 ? ping : null, tag: client.user?.tag ?? null },
+          stats,
+          activity30d: countActivitySince(db, guild.id, Date.now() - 30 * DAY_MS),
+          pending,
+          recent,
+          activity,
+          reveals,
+          names,
+          checks,
+          setup: { complete: isSetupComplete(s), done: setupDone, total: 3 },
+        },
+        viewCtx(res),
+      ),
+    });
+  });
 
   // --------------------------------------------------------------- settings
 
@@ -147,226 +361,189 @@ export function guildRouter(ctx: AppContext, service: ConfessionService): Router
       .sort((a, b) => (a as { rawPosition: number }).rawPosition - (b as { rawPosition: number }).rawPosition);
   const roles = (g: Guild) => [...g.roles.cache.values()].filter((r) => r.id !== g.id).sort((a, b) => b.position - a.position);
 
-  const channelWarnings = (g: Guild, id: string | null, label: string, needs: bigint[]): string[] => {
-    if (!id) return [];
-    const ch = g.channels.cache.get(id);
-    const me = g.members.me;
-    if (!ch) return [`The ${label} channel no longer exists.`];
-    if (!me) return [];
-    const perms = ch.permissionsFor(me);
-    const missing = needs.filter((p) => !perms?.has(p));
-    if (!missing.length) return [];
-    const names = Object.entries(PermissionFlagsBits)
-      .filter(([, v]) => missing.includes(v))
-      .map(([k]) => k.replace(/([a-z])([A-Z])/g, '$1 $2'));
-    return [`In #${ch.name} (${label}) the bot is missing: ${names.join(', ')}.`];
-  };
-
-  const renderSettings = (req: Request, res: Response, s: GuildSettings, errors: string[] = [], status = 200) => {
-    const { guild } = access(res);
-    const session = locals(res).session;
-    const base = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks, PermissionFlagsBits.AttachFiles];
-    const warnings = [
-      ...channelWarnings(guild, s.confessionChannelId, 'confessions', [
-        ...base,
-        ...(s.threadsEnabled ? [PermissionFlagsBits.CreatePublicThreads, PermissionFlagsBits.ManageThreads] : []),
-        PermissionFlagsBits.ManageMessages,
-      ]),
-      ...channelWarnings(guild, s.modChannelId, 'moderator', [...base, PermissionFlagsBits.ReadMessageHistory]),
-    ];
-    const chOptions = (sel: string | null) => html`<option value="">— none —</option>${textChannels(guild).map(
-      (c) => html`<option value="${c.id}"${c.id === sel ? html` selected` : ''}>#${c.name}</option>`,
-    )}`;
-    const check = (name: string, on: boolean, label: string, hint?: string) =>
-      html`<label class="switch"><input type="checkbox" name="${name}"${on ? html` checked` : ''}><span class="slider"></span><span>${label}${hint ? html`<small>${hint}</small>` : ''}</span></label>`;
-
-    page(
-      req,
-      res,
-      'Settings',
-      'settings',
-      html`
-      ${errors.length ? html`<div class="alert alert-error" role="alert"><strong>Please fix the following:</strong><ul>${errors.map((e) => html`<li>${e}</li>`)}</ul></div>` : ''}
-      ${warnings.length ? html`<div class="alert alert-warn"><ul>${warnings.map((w) => html`<li>${w}</li>`)}</ul></div>` : ''}
-      <form method="post" action="/g/${guild.id}/settings" class="stack">
-        ${csrfField(session)}
-        <section class="card">
-          <h2>Channels</h2>
-          <div class="grid2">
-            <label>Confession channel<select name="confession_channel_id">${chOptions(s.confessionChannelId)}</select></label>
-            <label>Moderator channel <small>(needed for the approval queue)</small><select name="mod_channel_id">${chOptions(s.modChannelId)}</select></label>
-          </div>
-        </section>
-        <section class="card">
-          <h2>Embed</h2>
-          <div class="grid2">
-            <label>Title template <small>{number} is replaced with the confession number</small>
-              <input name="embed_title_template" maxlength="256" required value="${s.embedTitleTemplate}"></label>
-            <label>Color<input type="color" name="embed_color" value="${s.embedColor}"></label>
-            <label class="span2">Footer <small>(optional)</small><input name="embed_footer" maxlength="2048" value="${s.embedFooter ?? ''}"></label>
-          </div>
-        </section>
-        <section class="card">
-          <h2>Threads</h2>
-          ${check('threads_enabled', s.threadsEnabled, 'Create a discussion thread for each confession')}
-          <label>Auto-archive threads after
-            <select name="thread_auto_archive_minutes">${ARCHIVE_OPTIONS.map(
-              (m) => html`<option value="${m}"${m === s.threadAutoArchiveMinutes ? html` selected` : ''}>${{ 60: '1 hour', 1440: '24 hours', 4320: '3 days', 10080: '1 week' }[m]}</option>`,
-            )}</select></label>
-        </section>
-        <section class="card">
-          <h2>Moderation</h2>
-          ${check('approval_required', s.approvalRequired, 'Require approval', 'Confessions wait in the moderator channel until approved.')}
-          <label>When a confession contains a blocked word
-            <select name="filter_action">
-              <option value="reject"${s.filterAction === 'reject' ? html` selected` : ''}>Reject it</option>
-              <option value="queue"${s.filterAction === 'queue' ? html` selected` : ''}>Send it to the approval queue</option>
-            </select></label>
-          ${check('images_enabled', s.imagesEnabled, 'Allow images', 'PNG, JPEG, GIF or WebP up to 8 MB. All metadata is stripped.')}
-          <fieldset>
-            <legend>Moderator roles <small>Members with these roles (and Administrators) can reveal, block, approve and delete.</small></legend>
-            <div class="roles">${roles(guild).map(
-              (role) => html`<label class="role"><input type="checkbox" name="allowed_role_ids" value="${role.id}"${s.allowedRoleIds.includes(role.id) ? html` checked` : ''}><span class="dot" data-color="${role.hexColor}"></span>${role.name}</label>`,
-            )}</div>
-          </fieldset>
-        </section>
-        <section class="card">
-          <h2>Limits &amp; privacy</h2>
-          <div class="grid3">
-            <label>Cooldown (seconds) <small>0 = off</small><input type="number" name="cooldown_seconds" min="0" max="86400" value="${s.cooldownSeconds}"></label>
-            <label>Daily cap <small>per user, rolling 24h, 0 = unlimited</small><input type="number" name="daily_cap" min="0" max="1000" value="${s.dailyCap}"></label>
-            <label>Retention (days) <small>erase authors after this many days; empty = keep forever</small><input type="number" name="retention_days" min="1" max="3650" value="${s.retentionDays ?? ''}"></label>
-          </div>
-        </section>
-        <div class="actions"><button class="btn">Save settings</button></div>
-      </form>
-      <section class="card">
-        <h2>Confess panel</h2>
-        <p class="muted">Posts (or updates) a message with a <strong>Confess</strong> button in the confession channel.</p>
-        <form method="post" action="/g/${guild.id}/panel">${csrfField(session)}<button class="btn btn-secondary">Post / refresh confess panel</button></form>
-      </section>`,
-      status,
-    );
-  };
-
-  r.get('/g/:guildId/settings', (req, res) => renderSettings(req, res, access(res).settings));
-
-  r.post('/g/:guildId/settings', (req, res) => {
+  const settingsData = (res: Response, values: FormValues, errors: Record<string, string>): SettingsData => {
     const { guild, settings } = access(res);
-    const parsed = SettingsFormSchema.safeParse(req.body);
-    if (!parsed.success) return renderSettings(req, res, settings, formatZodErrors(parsed.error), 400);
-    const next = toEditable(parsed.data);
-    const errors = validateAgainstGuild(next, {
-      isTextChannel: (id) => guild.channels.cache.get(id)?.type === ChannelType.GuildText,
-      isAssignableRole: (id) => id !== guild.id && guild.roles.cache.has(id),
+    const stats = confessionStats(db, guild.id);
+    return {
+      values,
+      errors,
+      channels: textChannels(guild).map((c) => ({ id: c.id, name: c.name })),
+      roles: roles(guild).map((r) => ({ id: r.id, name: r.name, color: r.hexColor, managed: r.managed })),
+      nextNumber: stats.maxNumber + 1,
+      panel: panelInfo(guild, settings),
+      blockedWordCount: listBlockedWords(db, guild.id).length,
+      authorStats: { withAuthor: stats.withAuthor, authorWiped: stats.authorWiped },
+      permChecks: permChecks(guild, settings),
+      inviteUrl: inviteUrl(ctx.config.clientId, guild.id),
+    };
+  };
+
+  const renderSection = (req: Request, res: Response, section: SettingsSection, values: FormValues, errors: Record<string, string> = {}, status = 200) => {
+    page(req, res, {
+      title: SECTION_META[section].title,
+      active: `settings:${section}`,
+      crumbs: [{ label: 'Settings', href: `/g/${access(res).guild.id}/settings/general` }, { label: SECTION_META[section].title }],
+      status,
+      body: settingsPage(section, settingsData(res, values, errors), viewCtx(res)),
     });
-    if (errors.length) return renderSettings(req, res, { ...settings, ...next }, errors, 400);
-    updateGuildSettings(db, guild.id, next);
-    memberCache.clear(); // role changes may alter who is authorized
-    back(res, 'settings', { ok: true, message: 'Settings saved.' });
+  };
+
+  const renderSetup = (req: Request, res: Response, step: number, values?: FormValues, errors: Record<string, string> = {}, status = 200) => {
+    const { guild, settings: s } = access(res);
+    const me = guild.members.me;
+    page(req, res, {
+      title: 'Setup Guide',
+      active: 'setup',
+      crumbs: [{ label: 'Setup Guide', href: `/g/${guild.id}/setup` }, { label: SETUP_STEPS[step - 1]!.title }],
+      status,
+      body: setupPage(
+        {
+          step,
+          settings: settingsData(res, values ?? toForm(s), errors),
+          guildName: guild.name,
+          botPerms: me
+            ? Object.entries(PermissionFlagsBits)
+                .filter(([, v]) => (BOT_PERMISSIONS & v) === v)
+                .map(([, v]) => ({ name: permName(v), ok: me.permissions.has(v) }))
+            : [],
+          channelName: s.confessionChannelId ? (guild.channels.cache.get(s.confessionChannelId)?.name ?? null) : null,
+          summary: { approval: s.approvalRequired, retentionDays: s.retentionDays, roleCount: s.allowedRoleIds.length, threads: s.threadsEnabled },
+        },
+        viewCtx(res),
+      ),
+    });
+  };
+
+  r.get('/g/:guildId/settings', (_req, res) => res.redirect(`/g/${access(res).guild.id}/settings/general`));
+
+  r.get('/g/:guildId/settings/:section', (req, res) => {
+    const section = req.params.section;
+    if (!isSection(section)) return void res.status(404).send(errorPage(locals(res).session, 404, 'Page not found', "That settings page doesn't exist."));
+    renderSection(req, res, section, toForm(access(res).settings));
   });
 
-  r.post('/g/:guildId/panel', async (_req, res) => back(res, 'settings', await service.postPanel(access(res).guild.id)));
+  /**
+   * Saves settings. A sectioned form (`_section`) posts only its own fields
+   * and the rest are taken from the stored settings; a form without
+   * `_section` must contain every field, as before.
+   */
+  r.post('/g/:guildId/settings', (req, res) => {
+    const { guild, settings } = access(res);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const section = isSection(body._section) ? body._section : null;
+    const values = section ? mergeSection(settings, section, body) : normalizeBody(body);
+
+    const fail = (errors: Record<string, string>) => {
+      const m = /^setup\/([2-6])$/.exec(typeof body._return === 'string' ? body._return : '');
+      if (m && section) return renderSetup(req, res, Number(m[1]) - 1, values, errors, 400);
+      return renderSection(req, res, section ?? 'general', values, errors, 400);
+    };
+
+    const parsed = SettingsFormSchema.safeParse(section ? values : body);
+    if (!parsed.success) return fail(fieldErrors(parsed.error));
+    const next = toEditable(parsed.data);
+    const here = section ? new Set<string>(SECTION_FIELDS[section]) : null;
+    const guildErrors = validateAgainstGuildFields(next, {
+      isTextChannel: (id) => guild.channels.cache.get(id)?.type === ChannelType.GuildText,
+      isAssignableRole: (id) => id !== guild.id && guild.roles.cache.has(id),
+    }).filter((e) => !here || here.has(e.field));
+    if (guildErrors.length) {
+      const errs: Record<string, string> = {};
+      for (const e of guildErrors) errs[e.field] ??= e.message;
+      return fail(errs);
+    }
+    updateGuildSettings(db, guild.id, next);
+    memberCache.clear(); // role changes may alter who is authorized
+    back(req, res, section ? `settings/${section}` : 'settings/general', { ok: true, message: 'Settings saved.' });
+  });
+
+  r.post('/g/:guildId/panel', async (req, res) => back(req, res, 'settings/general', await service.postPanel(access(res).guild.id)));
+
+  // ------------------------------------------------------------------ setup
+
+  r.get('/g/:guildId/setup', (_req, res) => {
+    const s = access(res).settings;
+    res.redirect(`/g/${access(res).guild.id}/setup/${s.confessionChannelId && !isSetupComplete(s) ? 6 : 1}`);
+  });
+
+  r.get('/g/:guildId/setup/:step', (req, res) => {
+    const step = intParam(req.params.step);
+    if (!step || step > SETUP_STEPS.length) return void res.redirect(`/g/${access(res).guild.id}/setup/1`);
+    renderSetup(req, res, step);
+  });
 
   // ------------------------------------------------------------ approval queue
 
-  const confessionText = (content: string | null, hasImage: boolean) =>
-    html`<div class="confession-text">${content ?? html`<em class="muted">(no text)</em>`}</div>${hasImage ? html`<div class="muted small">📎 includes an image</div>` : ''}`;
-
   r.get('/g/:guildId/queue', (req, res) => {
-    const { guild, authorized } = access(res);
-    const session = locals(res).session;
-    const pending = listPending(db, guild.id);
-    page(
-      req,
-      res,
-      'Approval queue',
-      'queue',
-      html`${pending.length === 0
-        ? html`<div class="card empty"><div class="big">✅</div><h2>All caught up</h2><p class="muted">No confessions are waiting for review.</p></div>`
-        : pending.map(
-            (c) => html`<article class="card confession">
-              <header><strong>#${c.number}</strong>${c.flagged ? html` <span class="pill pill-warn">matched a blocked word</span>` : ''}<span class="spacer"></span>${fmtDate(c.createdAt)}</header>
-              ${confessionText(c.content, c.hasImage)}
-              ${authorized
-                ? html`<div class="row-actions">
-                    <form method="post" action="/g/${guild.id}/queue/${c.id}/approve">${csrfField(session)}<button class="btn btn-success btn-sm">Approve</button></form>
-                    <form method="post" action="/g/${guild.id}/queue/${c.id}/reject" data-confirm="Reject confession #${c.number}? Its content will be discarded.">${csrfField(session)}<button class="btn btn-danger btn-sm">Reject</button></form>
-                  </div>`
-                : ''}
-            </article>`,
-          )}`,
-    );
+    const { guild, settings: s } = access(res);
+    page(req, res, {
+      title: 'Approval Queue',
+      active: 'queue',
+      body: queuePage(
+        {
+          pending: listPending(db, guild.id),
+          totalPending: countPending(db, guild.id),
+          approvalRequired: s.approvalRequired,
+          filterAction: s.filterAction,
+          modChannelName: s.modChannelId ? (guild.channels.cache.get(s.modChannelId)?.name ?? null) : null,
+        },
+        viewCtx(res),
+      ),
+    });
   });
 
   r.post('/g/:guildId/queue/:id/:action', requireMod, async (req, res) => {
     const { guild } = access(res);
     const id = intParam(req.params.id);
     const conf = id ? getConfessionById(db, id) : null;
-    if (!conf || conf.guildId !== guild.id) return back(res, 'queue', { ok: false, message: 'That confession was not found.' });
+    if (!conf || conf.guildId !== guild.id) return back(req, res, 'queue', { ok: false, message: 'That confession was not found.' });
     const mod = locals(res).session!.userId;
-    if (req.params.action === 'approve') return back(res, 'queue', await service.approve(guild.id, conf.id, mod));
-    if (req.params.action === 'reject') return back(res, 'queue', await service.reject(guild.id, conf.id, mod));
-    back(res, 'queue', { ok: false, message: 'Unknown action.' });
+    if (req.params.action === 'approve') return back(req, res, 'queue', await service.approve(guild.id, conf.id, mod));
+    if (req.params.action === 'reject') return back(req, res, 'queue', await service.reject(guild.id, conf.id, mod));
+    back(req, res, 'queue', { ok: false, message: 'Unknown action.' });
   });
 
   // -------------------------------------------------------- confession browser
 
-  const STATUSES: ConfessionStatus[] = ['pending', 'posted', 'rejected', 'deleted'];
+  const STATUS_FILTERS: ConfessionFilter[] = ['pending', 'posted', 'approved', 'rejected', 'deleted'];
 
-  const renderBrowser = async (req: Request, res: Response, revealed?: { number: number; result: Result & { userId?: string; username?: string } }) => {
-    const { guild, authorized } = access(res);
-    const session = locals(res).session;
-    const q = req.method === 'GET' ? req.query : {};
-    const status = STATUSES.includes(q.status as ConfessionStatus) ? (q.status as ConfessionStatus) : undefined;
+  const renderBrowser = async (req: Request, res: Response, reveal?: RevealOutcome) => {
+    const { guild } = access(res);
+    const q = (req.method === 'GET' ? req.query : {}) as Record<string, unknown>;
+    const status = STATUS_FILTERS.includes(q.status as ConfessionFilter) ? (q.status as ConfessionFilter) : undefined;
     const number = intParam(q.number);
+    const search = typeof q.q === 'string' ? q.q.slice(0, 200) : '';
+    const sort = q.sort === 'oldest' ? 'oldest' : 'newest';
     const pg = intParam(q.page) ?? 1;
-    const { rows, total } = listConfessions(db, guild.id, { status, number, page: pg, pageSize: PAGE_SIZE });
+    const { rows, total } = listConfessions(db, guild.id, { status, number, search, sort, page: pg, pageSize: PAGE_SIZE });
 
-    const jump = (c: { channelId: string | null; channelMessageId: string | null }) =>
-      c.channelId && c.channelMessageId ? html`<a href="https://discord.com/channels/${guild.id}/${c.channelId}/${c.channelMessageId}" target="_blank" rel="noopener noreferrer">open ↗</a>` : '';
+    const view = reveal?.number ?? intParam(q.view);
+    const conf = view ? getConfessionByNumber(db, guild.id, view) : null;
+    let detail = null;
+    if (conf) {
+      const audit = queryAudit(db, guild.id, { number: conf.number, page: 1, pageSize: 100, sort: 'oldest' }).rows;
+      detail = { conf, audit, names: await userLabels([conf.resolvedBy, ...audit.map((a) => a.revealerId)]) };
+    }
 
-    page(
-      req,
-      res,
-      'Confessions',
-      'confessions',
-      html`
-      ${revealed
-        ? html`<dialog open class="dialog" id="reveal-dialog">
-            <h2>Confession #${revealed.number}</h2>
-            ${revealed.result.ok && revealed.result.userId
-              ? html`<p>Submitted by <strong>${revealed.result.username ?? ''}</strong></p><p class="mono">User ID: ${revealed.result.userId}</p><p class="muted small">This reveal was recorded in the audit log.</p>`
-              : html`<p class="alert alert-error">${revealed.result.message}</p>`}
-            <form method="dialog"><a class="btn" href="/g/${guild.id}/confessions">Close</a></form>
-          </dialog>`
-        : ''}
-      <form class="card filters" method="get" action="/g/${guild.id}/confessions">
-        <label>Number<input type="number" name="number" min="1" value="${number ?? ''}" placeholder="e.g. 42"></label>
-        <label>Status<select name="status"><option value="">All</option>${STATUSES.map((s) => html`<option value="${s}"${s === status ? html` selected` : ''}>${s}</option>`)}</select></label>
-        <button class="btn btn-secondary">Search</button>
-        ${number || status ? html`<a class="btn btn-ghost" href="/g/${guild.id}/confessions">Clear</a>` : ''}
-      </form>
-      ${rows.length === 0
-        ? html`<div class="card empty"><p class="muted">No confessions found.</p></div>`
-        : html`<div class="card table-wrap"><table class="table">
-          <thead><tr><th>#</th><th>Status</th><th>Confession</th><th>Created</th><th></th></tr></thead>
-          <tbody>${rows.map(
-            (c) => html`<tr>
-              <td class="mono">${c.number}</td>
-              <td><span class="pill pill-${c.status}">${c.status}</span>${c.authorWipedAt ? html`<br><span class="muted small">author erased</span>` : ''}</td>
-              <td class="text-cell">${c.content || c.hasImage ? confessionText(c.content, c.hasImage) : html`<em class="muted">content cleared</em>`} ${jump(c)}</td>
-              <td class="nowrap">${fmtDate(c.createdAt)}</td>
-              <td class="row-actions">${authorized && c.authorEnc
-                ? html`<form method="post" action="/g/${guild.id}/confessions/${c.number}/reveal" data-confirm="Reveal the author of confession #${c.number}? This will be recorded in the audit log.">${csrfField(session)}<button class="btn btn-sm">Reveal</button></form>
-                  <form method="post" action="/g/${guild.id}/confessions/${c.number}/block" data-confirm="Block the author of #${c.number} from confessing? You won't see who it is.">${csrfField(session)}<button class="btn btn-secondary btn-sm">Block author</button></form>`
-                : ''}${authorized && c.status !== 'deleted'
-                ? html`<form method="post" action="/g/${guild.id}/confessions/${c.number}/delete" data-confirm="Delete confession #${c.number} and its thread? This cannot be undone.">${csrfField(session)}<button class="btn btn-danger btn-sm">Delete</button></form>`
-                : ''}</td>
-            </tr>`,
-          )}</tbody></table></div>
-          ${pagination(`/g/${guild.id}/confessions`, { status, number }, pg, total, PAGE_SIZE)}`}`,
-    );
+    page(req, res, {
+      title: conf ? `Confession #${conf.number}` : 'Confessions',
+      active: 'confessions',
+      crumbs: conf ? [{ label: 'Confessions', href: `/g/${guild.id}/confessions` }, { label: `#${conf.number}` }] : [{ label: 'Confessions' }],
+      body: browserPage(
+        {
+          rows,
+          total,
+          page: pg,
+          pageSize: PAGE_SIZE,
+          filters: { q: search, status, number, sort },
+          counts: confessionStats(db, guild.id),
+          detail,
+          detailMissing: view && !conf ? view : null,
+          reveal: reveal ?? null,
+        },
+        viewCtx(res),
+      ),
+    });
   };
 
   r.get('/g/:guildId/confessions', (req, res) => renderBrowser(req, res));
@@ -375,7 +552,7 @@ export function guildRouter(ctx: AppContext, service: ConfessionService): Router
     const { guild } = access(res);
     const number = intParam(req.params.number);
     const mod = locals(res).session!.userId;
-    if (!number || !getConfessionByNumber(db, guild.id, number)) return back(res, 'confessions', { ok: false, message: 'That confession was not found.' });
+    if (!number || !getConfessionByNumber(db, guild.id, number)) return back(req, res, 'confessions', { ok: false, message: 'That confession was not found.' });
     switch (req.params.action) {
       case 'reveal': {
         const result = await service.revealByNumber(guild.id, number, mod, 'web');
@@ -383,60 +560,26 @@ export function guildRouter(ctx: AppContext, service: ConfessionService): Router
         return renderBrowser(req, res, { number, result });
       }
       case 'block':
-        return back(res, 'confessions', service.blockAuthor(guild.id, number, mod));
+        return back(req, res, `confessions?view=${number}`, service.blockAuthor(guild.id, number, mod));
       case 'delete':
-        return back(res, 'confessions', await service.deleteConfession(guild.id, number, mod));
+        return back(req, res, `confessions?view=${number}`, await service.deleteConfession(guild.id, number, mod));
       default:
-        return back(res, 'confessions', { ok: false, message: 'Unknown action.' });
+        return back(req, res, 'confessions', { ok: false, message: 'Unknown action.' });
     }
   });
 
   // ------------------------------------------------------------ blocked words
 
-  const renderWords = (req: Request, res: Response, extra?: { test?: string; testResult?: string | null; error?: string; form?: { pattern: string; isRegex: boolean } }) => {
-    const { guild } = access(res);
-    const session = locals(res).session;
+  const renderWords = async (req: Request, res: Response, extra: { test?: string; testResult?: string | null; error?: string; form?: { pattern: string; isRegex: boolean } } = {}, status = 200) => {
+    const { guild, settings } = access(res);
     const words = listBlockedWords(db, guild.id);
-    page(
-      req,
-      res,
-      'Blocked words',
-      'words',
-      html`
-      <section class="card">
-        <h2>Add a blocked word</h2>
-        <p class="muted small">Plain words match whole words, ignoring case. Regular expressions are checked for patterns that could freeze the bot (e.g. nested quantifiers).</p>
-        ${extra?.error ? html`<div class="alert alert-error">${extra.error}</div>` : ''}
-        <form method="post" action="/g/${guild.id}/words" class="inline-form">
-          ${csrfField(session)}
-          <input name="pattern" maxlength="200" required placeholder="word or regex" value="${extra?.form?.pattern ?? ''}">
-          <label class="check"><input type="checkbox" name="is_regex"${extra?.form?.isRegex ? html` checked` : ''}> Regex</label>
-          <button class="btn">Add</button>
-        </form>
-      </section>
-      <section class="card">
-        <h2>Test</h2>
-        <form method="post" action="/g/${guild.id}/words/test" class="stack">
-          ${csrfField(session)}
-          <textarea name="text" rows="3" maxlength="4000" placeholder="Type a sample confession…">${extra?.test ?? ''}</textarea>
-          <div><button class="btn btn-secondary">Test against the list</button></div>
-        </form>
-        ${extra?.test !== undefined
-          ? extra.testResult
-            ? html`<div class="alert alert-warn">Blocked: matches <code>${extra.testResult}</code></div>`
-            : html`<div class="alert alert-ok">No blocked words matched.</div>`
-          : ''}
-      </section>
-      <section class="card">
-        <h2>Current list (${words.length})</h2>
-        ${words.length === 0
-          ? html`<p class="muted">No blocked words yet.</p>`
-          : html`<ul class="list">${words.map(
-              (w) => html`<li><code>${w.pattern}</code> ${w.isRegex ? html`<span class="pill">regex</span>` : ''}<span class="spacer"></span>
-                <form method="post" action="/g/${guild.id}/words/${w.id}/delete">${csrfField(session)}<button class="btn btn-ghost btn-sm">Remove</button></form></li>`,
-            )}</ul>`}
-      </section>`,
-    );
+    page(req, res, {
+      title: 'Blocked Words',
+      active: 'words',
+      status,
+      crumbs: [{ label: 'Settings', href: `/g/${guild.id}/settings/general` }, { label: 'Blocked Words' }],
+      body: wordsPage({ words, names: await userLabels(words.map((w) => w.createdBy)), filterAction: settings.filterAction, ...extra }, viewCtx(res)),
+    });
   };
 
   r.get('/g/:guildId/words', (req, res) => renderWords(req, res));
@@ -447,97 +590,81 @@ export function guildRouter(ctx: AppContext, service: ConfessionService): Router
     const pattern = typeof body.pattern === 'string' ? body.pattern : '';
     const isRegex = body.is_regex === 'on';
     const v = validateEntry(pattern, isRegex);
-    if (!v.ok) return renderWords(req, res, { error: v.error, form: { pattern, isRegex } });
+    if (!v.ok) return renderWords(req, res, { error: v.error, form: { pattern, isRegex } }, 400);
     const stored = isRegex ? pattern : pattern.trim();
     const added = addBlockedWord(db, guild.id, stored, isRegex, locals(res).session!.userId);
-    back(res, 'words', { ok: true, message: added ? 'Blocked word added.' : 'That entry is already on the list.' });
+    back(req, res, 'words', { ok: true, message: added ? 'Blocked word added.' : 'That entry is already on the list.' });
   });
 
   r.post('/g/:guildId/words/test', (req, res) => {
     const text = typeof (req.body as Record<string, unknown>).text === 'string' ? String((req.body as Record<string, unknown>).text).slice(0, 4000) : '';
     const result = compileMatcher(listBlockedWords(db, access(res).guild.id)).match(text);
-    renderWords(req, res, { test: text, testResult: result });
+    return renderWords(req, res, { test: text, testResult: result });
   });
 
   r.post('/g/:guildId/words/:id/delete', (req, res) => {
     const id = intParam(req.params.id);
     const removed = id ? removeBlockedWord(db, access(res).guild.id, id) : false;
-    back(res, 'words', { ok: removed, message: removed ? 'Blocked word removed.' : 'That entry was not found.' });
+    back(req, res, 'words', { ok: removed, message: removed ? 'Blocked word removed.' : 'That entry was not found.' });
   });
 
   // ---------------------------------------------------------------- block list
 
   r.get('/g/:guildId/blocks', async (req, res) => {
-    const { guild, authorized } = access(res);
-    const session = locals(res).session;
+    const { guild } = access(res);
     const blocks = listBlocks(db, guild.id);
-    const names = await userLabels(blocks.map((b) => b.addedBy));
-    page(
-      req,
-      res,
-      'Block list',
-      'blocks',
-      html`
-      ${authorized
-        ? html`<section class="card"><h2>Block a user by ID</h2>
-          <form method="post" action="/g/${guild.id}/blocks" class="inline-form">${csrfField(session)}
-            <input name="user_id" inputmode="numeric" pattern="\\d{17,20}" required placeholder="User ID, e.g. 123456789012345678">
-            <button class="btn">Block</button></form></section>`
-        : ''}
-      <section class="card">
-        <h2>Blocked (${blocks.length})</h2>
-        <p class="muted small">Entries are stored as keyed hashes. Whisper cannot show who they belong to.</p>
-        ${blocks.length === 0
-          ? html`<p class="muted">Nobody is blocked.</p>`
-          : html`<div class="table-wrap"><table class="table"><thead><tr><th>Entry</th><th>Source</th><th>Added by</th><th>Date</th><th></th></tr></thead><tbody>
-            ${blocks.map(
-              (b) => html`<tr><td class="mono">${b.authorHash.slice(0, 8)}</td>
-                <td>${b.source === 'confession' ? 'blocked from a confession' : 'blocked by user'}</td>
-                <td>${names.get(b.addedBy) ?? b.addedBy}</td><td class="nowrap">${fmtDate(b.createdAt)}</td>
-                <td>${authorized
-                  ? html`<form method="post" action="/g/${guild.id}/blocks/unblock" data-confirm="Unblock entry ${b.authorHash.slice(0, 8)}?">${csrfField(session)}<input type="hidden" name="hash" value="${b.authorHash}"><button class="btn btn-ghost btn-sm">Unblock</button></form>`
-                  : ''}</td></tr>`,
-            )}</tbody></table></div>`}
-      </section>`,
-    );
+    page(req, res, {
+      title: 'Blocked Authors',
+      active: 'blocks',
+      body: blocksPage({ blocks, names: await userLabels(blocks.map((b) => b.addedBy)) }, viewCtx(res)),
+    });
   });
 
   r.post('/g/:guildId/blocks', requireMod, (req, res) => {
     const id = String((req.body as Record<string, unknown>).user_id ?? '').trim();
-    if (!/^\d{17,20}$/.test(id)) return back(res, 'blocks', { ok: false, message: 'That is not a valid Discord user ID.' });
-    const r = service.blockUser(access(res).guild.id, id, locals(res).session!.userId);
-    back(res, 'blocks', { ok: r.ok, message: r.message.replace(`<@${id}>`, `User ${id}`) });
+    if (!/^\d{17,20}$/.test(id)) return back(req, res, 'blocks', { ok: false, message: 'That is not a valid Discord user ID.' });
+    const result = service.blockUser(access(res).guild.id, id, locals(res).session!.userId);
+    back(req, res, 'blocks', { ok: result.ok, message: result.message.replace(`<@${id}>`, `User ${id}`) });
   });
 
   r.post('/g/:guildId/blocks/unblock', requireMod, (req, res) => {
     const hash = String((req.body as Record<string, unknown>).hash ?? '');
-    if (!/^[0-9a-f]{64}$/.test(hash)) return back(res, 'blocks', { ok: false, message: 'Invalid entry.' });
+    if (!/^[0-9a-f]{64}$/.test(hash)) return back(req, res, 'blocks', { ok: false, message: 'Invalid entry.' });
     const removed = removeBlock(db, access(res).guild.id, hash);
-    back(res, 'blocks', { ok: removed, message: removed ? `Entry ${hash.slice(0, 8)} unblocked.` : 'That entry was not found.' });
+    back(req, res, 'blocks', { ok: removed, message: removed ? `Entry ${hash.slice(0, 8)} unblocked.` : 'That entry was not found.' });
+  });
+
+  // ------------------------------------------------------------ moderation log
+
+  r.get('/g/:guildId/moderation', async (req, res) => {
+    const { guild } = access(res);
+    const kind = ACTIVITY_KINDS.includes(req.query.type as ActivityKind) ? (req.query.type as ActivityKind) : undefined;
+    const pg = intParam(req.query.page) ?? 1;
+    const { rows, total } = listActivity(db, guild.id, { kind, page: pg, pageSize: PAGE_SIZE });
+    page(req, res, {
+      title: 'Moderation',
+      active: 'moderation',
+      body: activityPage({ rows, total, page: pg, pageSize: PAGE_SIZE, kind, names: await userLabels(rows.map((a) => a.actorId)) }, viewCtx(res)),
+    });
   });
 
   // ----------------------------------------------------------------- audit log
 
+  const METHODS: RevealMethod[] = ['command', 'context_menu', 'web'];
+
   r.get('/g/:guildId/audit', async (req, res) => {
     const { guild } = access(res);
     const pg = intParam(req.query.page) ?? 1;
-    const { rows, total } = listAudit(db, guild.id, pg, PAGE_SIZE);
-    const names = await userLabels(rows.map((r) => r.revealerId));
-    const method = { command: '/getconfession', context_menu: 'Context menu', web: 'Dashboard' } as const;
-    page(
-      req,
-      res,
-      'Reveal audit log',
-      'audit',
-      html`<section class="card">
-        <p class="muted small">Every time someone reveals a confession's author it is recorded here. The author is never stored in this log.</p>
-        ${rows.length === 0
-          ? html`<p class="muted">No reveals yet.</p>`
-          : html`<div class="table-wrap"><table class="table"><thead><tr><th>Revealed by</th><th>Confession</th><th>Method</th><th>Time</th></tr></thead><tbody>
-            ${rows.map((a) => html`<tr><td>${names.get(a.revealerId) ?? ''} <span class="muted mono small">${a.revealerId}</span></td><td class="mono">#${a.confessionNumber}</td><td>${method[a.method]}</td><td class="nowrap">${fmtDate(a.createdAt)}</td></tr>`)}
-            </tbody></table></div>${pagination(`/g/${guild.id}/audit`, {}, pg, total, PAGE_SIZE)}`}
-      </section>`,
-    );
+    const number = intParam(req.query.number);
+    const method = METHODS.includes(req.query.method as RevealMethod) ? (req.query.method as RevealMethod) : undefined;
+    const revealer = typeof req.query.revealer === 'string' && /^\d{17,20}$/.test(req.query.revealer.trim()) ? req.query.revealer.trim() : '';
+    const sort = req.query.sort === 'oldest' ? 'oldest' : 'newest';
+    const { rows, total } = queryAudit(db, guild.id, { page: pg, pageSize: PAGE_SIZE, number, method, revealerId: revealer || undefined, sort });
+    page(req, res, {
+      title: 'Reveal Audit Log',
+      active: 'audit',
+      body: auditPage({ rows, total, page: pg, pageSize: PAGE_SIZE, names: await userLabels(rows.map((a) => a.revealerId)), filters: { number, method, revealer, sort } }, viewCtx(res)),
+    });
   });
 
   return r;
@@ -551,25 +678,22 @@ export function serverListRouter(ctx: AppContext): Router {
   r.get('/servers', requireLogin, async (_req, res) => {
     const s = locals(res).session!;
     const guilds = (await refreshGuildsIfStale(ctx, s)).filter(canManage);
-    const withBot = guilds.filter((g) => ctx.client.guilds.cache.has(g.id));
+    const withBot = guilds
+      .filter((g) => ctx.client.guilds.cache.has(g.id))
+      .map((g) => {
+        const settings = peekGuild(ctx.db, g.id);
+        return { id: g.id, name: g.name, icon: g.icon, pending: countPending(ctx.db, g.id), configured: settings ? isSetupComplete(settings) : false };
+      });
     const withoutBot = guilds.filter((g) => !ctx.client.guilds.cache.has(g.id));
-    const tile = (g: (typeof guilds)[number], href: string, cta: string, external = false) =>
-      html`<a class="server" href="${href}"${external ? html` target="_blank" rel="noopener noreferrer"` : ''}>${guildIcon(g.id, g.name, g.icon, 64)}<span class="server-name">${g.name}</span><span class="btn btn-sm${external ? ' btn-secondary' : ''}">${cta}</span></a>`;
     res.send(
       layout({
         title: 'Your servers',
         session: s,
         flash: locals(res).flash,
-        body: html`
-        <div class="toolbar">
-          <a class="btn" href="${inviteUrl(ctx.config.clientId)}" target="_blank" rel="noopener noreferrer">➕ Invite the bot</a>
-          <form method="post" action="/servers/refresh">${csrfField(s)}<button class="btn btn-ghost">↻ Refresh list</button></form>
-        </div>
-        <h2 class="section-title">Manage</h2>
-        ${withBot.length ? html`<div class="servers">${withBot.map((g) => tile(g, `/g/${g.id}/settings`, 'Open'))}</div>` : html`<p class="muted">Whisper isn't in any server you manage yet.</p>`}
-        ${withoutBot.length
-          ? html`<h2 class="section-title">Add Whisper</h2><div class="servers">${withoutBot.map((g) => tile(g, inviteUrl(ctx.config.clientId, g.id), 'Invite', true))}</div>`
-          : ''}`,
+        active: 'servers',
+        botReady: ctx.client.isReady(),
+        crumbs: [{ label: 'Your servers' }],
+        body: serversPage({ withBot, withoutBot, invite: inviteUrl(ctx.config.clientId), inviteFor: (id) => inviteUrl(ctx.config.clientId, id) }, s),
       }),
     );
   });

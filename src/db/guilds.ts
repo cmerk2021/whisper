@@ -83,6 +83,12 @@ export function getGuild(db: DB, guildId: string): GuildSettings {
   return fromRow(row);
 }
 
+/** Like getGuild, but read-only: returns null instead of creating the row. */
+export function peekGuild(db: DB, guildId: string): GuildSettings | null {
+  const row = db.prepare('SELECT * FROM guilds WHERE id = ?').get(guildId) as GuildRow | undefined;
+  return row ? fromRow(row) : null;
+}
+
 export function listGuildsWithRetention(db: DB): GuildSettings[] {
   return (db.prepare('SELECT * FROM guilds WHERE retention_days IS NOT NULL').all() as GuildRow[]).map(fromRow);
 }
