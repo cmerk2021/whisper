@@ -1,0 +1,16 @@
+services:
+  whisper:
+    # Replace "cmerk2021" with the GitHub user/org that publishes the image
+    # if you are running your own fork. See README → "Docker image".
+    image: ghcr.io/cmerk2021/whisper:latest
+    container_name: whisper
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "3000:3000"
+    volumes:
+      # Named volume: holds the SQLite database. Back it up together with ENCRYPTION_KEY.
+      - whisper-data:/data
+
+volumes:
+  whisper-data:
